@@ -1,7 +1,8 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { useNavigate, Link } from "react-router-dom";
 import { sendRequest, getRequests, updateRequestStatus, ConnectionRequest, getUserById, getAllUsers, User } from "@/lib/firebase";
+import { findEnhancedMatches, findEmbeddingMatches, getMatchExplanation } from "@/lib/matchingAlgorithm";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -19,6 +20,8 @@ const Dashboard = () => {
   const [userProfiles, setUserProfiles] = useState<any[]>([]);
   const [requests, setRequests] = useState<ConnectionRequest[]>([]);
   const [requestUsers, setRequestUsers] = useState<Record<string, User>>({});
+  const [matches, setMatches] = useState<any[]>([]);
+  const openAIKey = import.meta.env.VITE_OPENAI_API_KEY; // set this in .env.local to enable embeddings
 
   useEffect(() => {
     if (!currentUser) {
@@ -52,6 +55,11 @@ const Dashboard = () => {
     }
     setRequestUsers(users);
   };
+
+  // Count pending incoming requests
+  const pendingRequestCount = requests.filter(
+    r => r.toUid === currentUser?.uid && r.status === 'pending'
+  ).length;
 
   const handleConnect = async (uid: string) => {
     if (!currentUser) return;
@@ -132,68 +140,50 @@ const Dashboard = () => {
   // Get current user's profile
   const currentUserProfile = userProfiles.find(profile => profile.uid === currentUser?.uid);
 
-  // Matching algorithm: Find complementary skill matches
-  const findMatches = useCallback(() => {
-    if (!currentUserProfile || !currentUserProfile.skills || !currentUserProfile.seeking) {
-      return [];
-    }
+  useEffect(() => {
+    let active = true;
 
-    const currentUserSkills = currentUserProfile.skills;
-    const currentUserSeeking = currentUserProfile.seeking;
-
-    const otherUsers = [
-      ...userProfiles.filter(profile => profile.uid !== currentUserProfile.uid),
-      ...profiles.map(p => ({
-        uid: `dummy_${p.id}`,
-        displayName: p.name,
-        photoURL: p.avatar,
-        occupation: p.role,
-        skills: p.skills,
-        seeking: p.seeking
-      }))
-    ];
-
-    const profileMatches = otherUsers.map(profile => {
-      let matchScore = 0;
-      const matchReasons = [];
-
-      // Helper for case-insensitive check
-      const normalize = (s: string) => s.toLowerCase().trim();
-      const seekerNormalized = currentUserSeeking.map(normalize);
-      const teacherNormalized = currentUserSkills.map(normalize);
-
-      // Check if other user's skills match what current user is seeking
-      const skillMatches = (profile.skills || []).filter(skill => seekerNormalized.includes(normalize(skill)));
-      if (skillMatches.length > 0) {
-        matchScore += 1;
-        matchReasons.push(`Can teach: ${skillMatches.join(', ')}`);
+    const loadMatches = async () => {
+      if (!currentUserProfile || !currentUserProfile.skills || !currentUserProfile.seeking) {
+        setMatches([]);
+        return;
       }
 
-      // Check if other user's seeking matches what current user can teach
-      const seekingMatches = (profile.seeking || []).filter(skill => teacherNormalized.includes(normalize(skill)));
-      if (seekingMatches.length > 0) {
-        matchScore += 1;
-        matchReasons.push(`Wants to learn: ${seekingMatches.join(', ')}`);
+      const otherUsers = [
+        ...userProfiles.filter(profile => profile.uid !== currentUserProfile.uid),
+        ...profiles.map(p => ({
+          uid: `dummy_${p.id}`,
+          displayName: p.name,
+          photoURL: p.avatar,
+          occupation: p.role,
+          skills: p.skills,
+          seeking: p.seeking
+        }))
+      ];
+
+      try {
+        const profileMatches = openAIKey
+          ? await findEmbeddingMatches(currentUserProfile, otherUsers, openAIKey)
+          : findEnhancedMatches(currentUserProfile, otherUsers);
+
+        if (active) {
+          setMatches(profileMatches.length > 0 ? [{ profile: currentUserProfile, matches: profileMatches }] : []);
+        }
+      } catch (error) {
+        console.error("Error loading AI matches:", error);
+        if (active) {
+          const fallbackMatches = findEnhancedMatches(currentUserProfile, otherUsers);
+          setMatches(fallbackMatches.length > 0 ? [{ profile: currentUserProfile, matches: fallbackMatches }] : []);
+        }
       }
+    };
 
-      if (matchScore > 0) {
-        return {
-          uid: profile.uid,
-          displayName: profile.displayName,
-          photoURL: profile.photoURL,
-          occupation: profile.occupation,
-          matchScore,
-          matchReasons
-        };
-      }
-      return null;
-    }).filter(Boolean);
+    loadMatches();
 
-    // Return in the format expected by the display: [{ profile: currentUserProfile, matches: profileMatches }]
-    return profileMatches.length > 0 ? [{ profile: currentUserProfile, matches: profileMatches }] : [];
-  }, [currentUserProfile, userProfiles]);
-
-  const matches = findMatches();
+    return () => {
+      active = false;
+    };
+  }, [currentUserProfile, userProfiles, openAIKey]);
 
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setSearchTerm(e.target.value);
@@ -264,11 +254,16 @@ const Dashboard = () => {
               Add Skill
             </Button>
             {/* Messages Section */}
-            <Link to="/messages">
+            <Link to="/messages" className="relative">
               <Button variant="outline" className="bg-transparent border-white/20 text-white hover:bg-white/10 hover:text-white">
                 <MessageSquare className="mr-2 h-4 w-4" />
                 Messages
               </Button>
+              {pendingRequestCount > 0 && (
+                <span className="absolute top-0 right-0 inline-flex items-center justify-center px-2 py-1 text-xs font-bold leading-none text-white transform translate-x-1/2 -translate-y-1/2 bg-emerald-800 rounded-full">
+                  {pendingRequestCount}
+                </span>
+              )}
             </Link>
             {/* Manage Profile */}
             <Link to="/profile">
@@ -305,9 +300,14 @@ const Dashboard = () => {
               <Users className="mr-2 h-4 w-4" />
               Profiles
             </TabsTrigger>
-            <TabsTrigger value="requests" className="data-[state=active]:bg-brainbarter-sage data-[state=active]:text-white rounded-lg font-medium">
+            <TabsTrigger value="requests" className="data-[state=active]:bg-brainbarter-sage data-[state=active]:text-white rounded-lg font-medium relative">
               <Clock className="mr-2 h-4 w-4" />
               Requests
+              {pendingRequestCount > 0 && (
+                <span className="absolute top-1 right-1 inline-flex items-center justify-center w-5 h-5 text-xs font-bold text-white bg-emerald-800 rounded-full">
+                  {pendingRequestCount}
+                </span>
+              )}
             </TabsTrigger>
           </TabsList>
           <TabsContent value="matches" className="space-y-4">
@@ -337,17 +337,32 @@ const Dashboard = () => {
                           <h4 className="font-medium mb-3">Recommended Matches:</h4>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                             {profileMatches.map((match) => (
-                              <Card key={match.uid} className="p-3 border-l-4 border-l-brainbarter-sage">
+                              <Card key={match.uid} className={`p-3 border-l-4 ${match.bidirectionalMatch ? 'border-l-emerald-500 bg-emerald-50/30' : 'border-l-brainbarter-sage'}`}>
                                 <div className="flex items-start gap-3">
                                   <Avatar className="h-8 w-8">
                                     <AvatarImage src={match.photoURL} alt={match.displayName} />
                                     <AvatarFallback>{match.displayName?.split(' ').map(n => n[0]).join('')}</AvatarFallback>
                                   </Avatar>
                                   <div className="flex-1">
-                                    <div className="font-medium">{match.displayName}</div>
+                                    <div className="font-medium flex items-center gap-2">
+                                      {match.displayName}
+                                      {match.bidirectionalMatch && (
+                                        <span className="text-xs bg-emerald-500 text-white px-2 py-0.5 rounded-full">Mutual Match!</span>
+                                      )}
+                                    </div>
                                     <div className="text-sm text-muted-foreground">{match.occupation || 'Professional'}</div>
-                                    <div className="text-xs mt-1">
-                                      <span className="font-medium text-brainbarter-sage">Match Score: {match.matchScore}/2</span>
+                                    <div className="text-xs mt-1 flex items-center gap-2">
+                                      <span className="font-medium text-brainbarter-sage">
+                                        Match Score: {Math.round(match.matchScore * 10) / 10}/5
+                                      </span>
+                                      <div className="flex gap-0.5">
+                                        {Array.from({ length: 5 }).map((_, i) => (
+                                          <div
+                                            key={i}
+                                            className={`h-1.5 w-1.5 rounded-full ${i < Math.round(match.matchScore) ? 'bg-brainbarter-sage' : 'bg-gray-300'}`}
+                                          />
+                                        ))}
+                                      </div>
                                     </div>
                                     <div className="text-xs text-muted-foreground mt-1">
                                       {match.matchReasons.join(' • ')}
